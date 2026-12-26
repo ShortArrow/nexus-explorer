@@ -9,6 +9,48 @@ use flate2::Compression;
 use thiserror::Error;
 
 
+/// Returns the archive entry `name` as a path relative to the extraction root,
+/// or `None` when it is absolute, carries a drive prefix in any component,
+/// names a Windows alternate data stream, or climbs above the root with `..`.
+pub fn enclosed_relative_path(name: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let mut relative = PathBuf::new();
+    for component in Path::new(name).components() {
+        match component {
+            Component::Normal(part) if is_plain_file_name(part) => relative.push(part),
+            Component::Normal(_) => return None,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !relative.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(relative)
+}
+
+/// True when `part` parses back as exactly one normal component, so pushing it cannot
+/// replace the path built so far, and on Windows holds no `:` that would open a drive or stream.
+fn is_plain_file_name(part: &std::ffi::OsStr) -> bool {
+    use std::path::Component;
+
+    let mut components = Path::new(part).components();
+    let single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(p)), None) if p == part
+    );
+    single_normal && !(cfg!(windows) && part.to_string_lossy().contains(':'))
+}
+
+/// The entry's path relative to the extraction root, by zip's own check and then ours.
+fn zip_entry_relative_path(file: &zip::read::ZipFile<'_>) -> Option<PathBuf> {
+    file.enclosed_name()
+        .and_then(|p| enclosed_relative_path(&p.to_string_lossy()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
     Zip,
@@ -152,6 +194,9 @@ pub enum ArchiveError {
 
     #[error("Extraction failed: {0}")]
     ExtractionFailed(String),
+
+    #[error("Entry would be written outside the destination: {0}")]
+    UnsafeEntryPath(String),
 
     #[error("Compression failed: {0}")]
     CompressionFailed(String),
@@ -559,9 +604,11 @@ impl ArchiveManager {
         let total_files = archive.len();
         let mut total_bytes: u64 = 0;
         for i in 0..total_files {
-            if let Ok(f) = archive.by_index(i) {
-                total_bytes += f.size();
+            let f = archive.by_index(i)?;
+            if zip_entry_relative_path(&f).is_none() {
+                return Err(ArchiveError::UnsafeEntryPath(f.name().to_string()));
             }
+            total_bytes += f.size();
         }
         
         let mut progress = ArchiveProgress::new(total_files, total_bytes);
@@ -582,7 +629,9 @@ impl ArchiveManager {
                 }
             }
             
-            let out_path = options.destination.join(&file_name);
+            let relative = zip_entry_relative_path(&file)
+                .ok_or_else(|| ArchiveError::UnsafeEntryPath(file_name.clone()))?;
+            let out_path = options.destination.join(relative);
             
             if out_path.exists() {
                 match options.overwrite {
@@ -724,6 +773,9 @@ impl ArchiveManager {
         F: Fn(ArchiveProgress),
     {
         let entries = self.list_7z_contents(archive_path)?;
+        if let Some(unsafe_entry) = entries.iter().find(|e| enclosed_relative_path(&e.path).is_none()) {
+            return Err(ArchiveError::UnsafeEntryPath(unsafe_entry.path.clone()));
+        }
         let total_files = entries.len();
         let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
         
@@ -741,7 +793,10 @@ impl ArchiveManager {
                 progress.update(&file_name, current_index, bytes_extracted);
                 progress_callback(progress.clone());
                 
-                let out_path = dest.join(entry.name());
+                let relative = enclosed_relative_path(entry.name()).ok_or_else(|| {
+                    sevenz_rust::Error::other(format!("unsafe entry path: {}", entry.name()))
+                })?;
+                let out_path = dest.join(relative);
                 
                 if out_path.exists() {
                     match options.overwrite {

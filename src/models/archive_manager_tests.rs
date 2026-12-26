@@ -543,3 +543,110 @@ proptest! {
         }
     }
 }
+
+/// Names that point outside an extraction root `dest` placed at `<root>/dest`.
+/// Both escape targets stay under `root`, so a failing run writes nothing outside the temp dir.
+fn escaping_entry_names(root: &Path) -> Vec<(String, PathBuf)> {
+    let absolute = root.join("outside").join("abs.txt");
+    vec![
+        ("../escaped.txt".to_string(), root.join("escaped.txt")),
+        (absolute.to_string_lossy().replace('\\', "/"), absolute),
+    ]
+}
+
+fn extract_to_dest(archive_path: &Path, dest: &Path) -> std::result::Result<(), ArchiveError> {
+    let options = ExtractOptions {
+        destination: dest.to_path_buf(),
+        password: None,
+        overwrite: OverwriteMode::Replace,
+    };
+    ArchiveManager::new().extract(archive_path, &options, |_| {})
+}
+
+fn write_zip(path: &Path, names: &[&str]) {
+    let mut writer = zip::ZipWriter::new(File::create(path).unwrap());
+    for name in names {
+        writer.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"payload").unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+fn write_7z(path: &Path, source: &Path, names: &[&str]) {
+    let mut writer = sevenz_rust::SevenZWriter::create(path).unwrap();
+    for name in names {
+        let entry = sevenz_rust::SevenZArchiveEntry::from_path(source, name.to_string());
+        writer.push_archive_entry(entry, Some(File::open(source).unwrap())).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
+fn test_extract_zip_rejects_entries_outside_destination() {
+    for case in 0..2 {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let (name, escape_target) = escaping_entry_names(root).swap_remove(case);
+        let archive_path = root.join("evil.zip");
+        let dest = root.join("dest");
+        write_zip(&archive_path, &["safe.txt", &name]);
+
+        let result = extract_to_dest(&archive_path, &dest);
+
+        assert!(matches!(result, Err(ArchiveError::UnsafeEntryPath(_))), "{name}: {result:?}");
+        assert!(!escape_target.exists(), "{name} escaped to {}", escape_target.display());
+        assert!(!dest.join("safe.txt").exists(), "{name}: nothing is extracted from a rejected archive");
+    }
+}
+
+#[test]
+fn test_extract_7z_rejects_entries_outside_destination() {
+    for case in 0..2 {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        let (name, escape_target) = escaping_entry_names(root).swap_remove(case);
+        let source = create_test_file(root, "source.txt", b"payload");
+        let archive_path = root.join("evil.7z");
+        let dest = root.join("dest");
+        write_7z(&archive_path, &source, &["safe.txt", &name]);
+
+        let result = extract_to_dest(&archive_path, &dest);
+
+        assert!(matches!(result, Err(ArchiveError::UnsafeEntryPath(_))), "{name}: {result:?}");
+        assert!(!escape_target.exists(), "{name} escaped to {}", escape_target.display());
+        assert!(!dest.join("safe.txt").exists(), "{name}: nothing is extracted from a rejected archive");
+    }
+}
+
+#[test]
+fn test_enclosed_relative_path() {
+    assert_eq!(enclosed_relative_path("a/b.txt"), Some(PathBuf::from("a").join("b.txt")));
+    assert_eq!(enclosed_relative_path("a/../b.txt"), Some(PathBuf::from("b.txt")));
+    assert_eq!(enclosed_relative_path("./a.txt"), Some(PathBuf::from("a.txt")));
+    assert_eq!(enclosed_relative_path("../a.txt"), None);
+    assert_eq!(enclosed_relative_path("a/../../b.txt"), None);
+    assert_eq!(enclosed_relative_path("/etc/passwd"), None);
+    #[cfg(windows)]
+    {
+        assert_eq!(enclosed_relative_path("C:/Windows/x.txt"), None);
+        assert_eq!(enclosed_relative_path("C:x.txt"), None);
+        assert_eq!(enclosed_relative_path("..\\a.txt"), None);
+        assert_eq!(enclosed_relative_path("a/C:evil.txt"), None);
+        assert_eq!(enclosed_relative_path("a/C:/evil.txt"), None);
+        assert_eq!(enclosed_relative_path("./C:evil.txt"), None);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn test_extract_zip_rejects_drive_prefix_inside_entry_name() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let archive_path = root.join("evil.zip");
+    let dest = root.join("dest");
+    write_zip(&archive_path, &["a/C:evil.txt"]);
+
+    let result = extract_to_dest(&archive_path, &dest);
+
+    assert!(matches!(result, Err(ArchiveError::UnsafeEntryPath(_))), "{result:?}");
+}
