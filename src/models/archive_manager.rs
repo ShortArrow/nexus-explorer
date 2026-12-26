@@ -223,13 +223,13 @@ impl ArchiveManager {
         for i in 0..archive.len() {
             let file = archive.by_index(i)?;
             entries.push(ArchiveEntry {
-                path: file.name().to_string(),
+                path: file.name()?.into_owned(),
                 is_dir: file.is_dir(),
                 size: file.size(),
                 compressed_size: file.compressed_size(),
                 modified: file.last_modified().and_then(|dt| {
                     use std::time::{Duration, UNIX_EPOCH};
-                    let secs = dt.to_time()
+                    let secs = time::PrimitiveDateTime::try_from(dt).map(|t| t.assume_utc())
                         .map(|t| t.unix_timestamp() as u64)
                         .unwrap_or(0);
                     if secs > 0 {
@@ -569,7 +569,7 @@ impl ArchiveManager {
         
         for i in 0..total_files {
             let mut file = archive.by_index(i)?;
-            let file_name = file.name().to_string();
+            let file_name = file.name()?.into_owned();
             
             progress.update(&file_name, i, bytes_extracted);
             progress_callback(progress.clone());
@@ -596,7 +596,7 @@ impl ArchiveManager {
                         {
                             if let Ok(existing_time) = existing_meta.modified() {
                                 use std::time::{Duration, UNIX_EPOCH};
-                                let archive_secs = archive_time.to_time()
+                                let archive_secs = time::PrimitiveDateTime::try_from(archive_time).map(|t| t.assume_utc())
                                     .map(|t| t.unix_timestamp() as u64)
                                     .unwrap_or(0);
                                 let archive_system_time = UNIX_EPOCH + Duration::from_secs(archive_secs);
