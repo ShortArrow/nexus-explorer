@@ -9,6 +9,27 @@ use flate2::Compression;
 use thiserror::Error;
 
 
+/// Returns the archive entry `name` as a path relative to the extraction root,
+/// or `None` when it is absolute, carries a drive prefix, or climbs above the root with `..`.
+pub fn enclosed_relative_path(name: &str) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let mut relative = PathBuf::new();
+    for component in Path::new(name).components() {
+        match component {
+            Component::Normal(part) => relative.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !relative.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(relative)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
     Zip,
@@ -152,6 +173,9 @@ pub enum ArchiveError {
 
     #[error("Extraction failed: {0}")]
     ExtractionFailed(String),
+
+    #[error("Entry would be written outside the destination: {0}")]
+    UnsafeEntryPath(String),
 
     #[error("Compression failed: {0}")]
     CompressionFailed(String),
@@ -559,9 +583,11 @@ impl ArchiveManager {
         let total_files = archive.len();
         let mut total_bytes: u64 = 0;
         for i in 0..total_files {
-            if let Ok(f) = archive.by_index(i) {
-                total_bytes += f.size();
+            let f = archive.by_index(i)?;
+            if f.enclosed_name().is_none() {
+                return Err(ArchiveError::UnsafeEntryPath(f.name().to_string()));
             }
+            total_bytes += f.size();
         }
         
         let mut progress = ArchiveProgress::new(total_files, total_bytes);
@@ -582,7 +608,9 @@ impl ArchiveManager {
                 }
             }
             
-            let out_path = options.destination.join(&file_name);
+            let relative = file.enclosed_name()
+                .ok_or_else(|| ArchiveError::UnsafeEntryPath(file_name.clone()))?;
+            let out_path = options.destination.join(relative);
             
             if out_path.exists() {
                 match options.overwrite {
@@ -724,6 +752,9 @@ impl ArchiveManager {
         F: Fn(ArchiveProgress),
     {
         let entries = self.list_7z_contents(archive_path)?;
+        if let Some(unsafe_entry) = entries.iter().find(|e| enclosed_relative_path(&e.path).is_none()) {
+            return Err(ArchiveError::UnsafeEntryPath(unsafe_entry.path.clone()));
+        }
         let total_files = entries.len();
         let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
         
@@ -741,7 +772,10 @@ impl ArchiveManager {
                 progress.update(&file_name, current_index, bytes_extracted);
                 progress_callback(progress.clone());
                 
-                let out_path = dest.join(entry.name());
+                let relative = enclosed_relative_path(entry.name()).ok_or_else(|| {
+                    sevenz_rust::Error::other(format!("unsafe entry path: {}", entry.name()))
+                })?;
+                let out_path = dest.join(relative);
                 
                 if out_path.exists() {
                     match options.overwrite {
