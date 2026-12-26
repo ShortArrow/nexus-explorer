@@ -10,14 +10,16 @@ use thiserror::Error;
 
 
 /// Returns the archive entry `name` as a path relative to the extraction root,
-/// or `None` when it is absolute, carries a drive prefix, or climbs above the root with `..`.
+/// or `None` when it is absolute, carries a drive prefix in any component,
+/// names a Windows alternate data stream, or climbs above the root with `..`.
 pub fn enclosed_relative_path(name: &str) -> Option<PathBuf> {
     use std::path::Component;
 
     let mut relative = PathBuf::new();
     for component in Path::new(name).components() {
         match component {
-            Component::Normal(part) => relative.push(part),
+            Component::Normal(part) if is_plain_file_name(part) => relative.push(part),
+            Component::Normal(_) => return None,
             Component::CurDir => {}
             Component::ParentDir => {
                 if !relative.pop() {
@@ -28,6 +30,25 @@ pub fn enclosed_relative_path(name: &str) -> Option<PathBuf> {
         }
     }
     Some(relative)
+}
+
+/// True when `part` parses back as exactly one normal component, so pushing it cannot
+/// replace the path built so far, and on Windows holds no `:` that would open a drive or stream.
+fn is_plain_file_name(part: &std::ffi::OsStr) -> bool {
+    use std::path::Component;
+
+    let mut components = Path::new(part).components();
+    let single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(p)), None) if p == part
+    );
+    single_normal && !(cfg!(windows) && part.to_string_lossy().contains(':'))
+}
+
+/// The entry's path relative to the extraction root, by zip's own check and then ours.
+fn zip_entry_relative_path(file: &zip::read::ZipFile<'_>) -> Option<PathBuf> {
+    file.enclosed_name()
+        .and_then(|p| enclosed_relative_path(&p.to_string_lossy()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -584,7 +605,7 @@ impl ArchiveManager {
         let mut total_bytes: u64 = 0;
         for i in 0..total_files {
             let f = archive.by_index(i)?;
-            if f.enclosed_name().is_none() {
+            if zip_entry_relative_path(&f).is_none() {
                 return Err(ArchiveError::UnsafeEntryPath(f.name().to_string()));
             }
             total_bytes += f.size();
@@ -608,7 +629,7 @@ impl ArchiveManager {
                 }
             }
             
-            let relative = file.enclosed_name()
+            let relative = zip_entry_relative_path(&file)
                 .ok_or_else(|| ArchiveError::UnsafeEntryPath(file_name.clone()))?;
             let out_path = options.destination.join(relative);
             

@@ -631,5 +631,22 @@ fn test_enclosed_relative_path() {
         assert_eq!(enclosed_relative_path("C:/Windows/x.txt"), None);
         assert_eq!(enclosed_relative_path("C:x.txt"), None);
         assert_eq!(enclosed_relative_path("..\\a.txt"), None);
+        assert_eq!(enclosed_relative_path("a/C:evil.txt"), None);
+        assert_eq!(enclosed_relative_path("a/C:/evil.txt"), None);
+        assert_eq!(enclosed_relative_path("./C:evil.txt"), None);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn test_extract_zip_rejects_drive_prefix_inside_entry_name() {
+    let temp_dir = TempDir::new().unwrap();
+    let root = temp_dir.path();
+    let archive_path = root.join("evil.zip");
+    let dest = root.join("dest");
+    write_zip(&archive_path, &["a/C:evil.txt"]);
+
+    let result = extract_to_dest(&archive_path, &dest);
+
+    assert!(matches!(result, Err(ArchiveError::UnsafeEntryPath(_))), "{result:?}");
 }
