@@ -89,6 +89,25 @@ proptest! {
 }
 
 #[test]
+fn test_archive_listing_zip_reads_entry_time_as_utc() {
+    let temp_dir = TempDir::new().unwrap();
+    let archive_path = temp_dir.path().join("dated.zip");
+    let mut writer = zip::ZipWriter::new(File::create(&archive_path).unwrap());
+    let stamp = zip::DateTime::from_date_and_time(2020, 1, 2, 3, 4, 4).unwrap();
+    let options = zip::write::SimpleFileOptions::default().last_modified_time(stamp);
+    writer.start_file("a.txt", options).unwrap();
+    writer.write_all(b"a").unwrap();
+    writer.finish().unwrap();
+
+    let entries = ArchiveManager::new().list_contents(&archive_path).unwrap();
+
+    let expected = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_934_244);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, "a.txt");
+    assert_eq!(entries[0].modified, Some(expected));
+}
+
+#[test]
 fn test_archive_listing_zip() {
     let temp_dir = TempDir::new().unwrap();
     let source_dir = temp_dir.path().join("source");
